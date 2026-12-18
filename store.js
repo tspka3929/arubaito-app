@@ -1,17 +1,24 @@
 /* データの保存先：GitHub の「非公開」リポジトリ（data フォルダの CSV）
+ * - 共用リポジトリ   ○○        ：シフト・実績・スタッフの表示名（スタッフ用のキーで読める）
+ * - 管理者リポジトリ ○○-admin  ：氏名・時給・交通費（管理者用のキーだけが読める）
+ *   画面を隠すだけでなく、置き場所とキーの権限で時給を守る。
  * - 書き込みは毎回「最新を読む → 自分の変更だけ当てる → 保存」。
  *   同時に他の端末が保存していた場合は、読み直してやり直すので、他の人の変更を消さない。
  * - CSV の形式は PC 版と同じ。
  */
 'use strict';
 
+const ROLE = document.documentElement.dataset.role === 'admin' ? 'admin' : 'staff';
 const FILES = {
-  staff:    { name: 'staff.csv',        label: 'スタッフ', header: ['ID', '氏名', '氏名カナ', '表示名', '時給額', '時給額適用開始日', '休憩時間(分)', '片道交通費', '備考', '削除'] },
-  wages:    { name: 'wage_history.csv', label: '時給履歴', header: ['スタッフID', '時給額', '適用開始日'] },
+  staff:    { name: 'staff.csv',        admin: true, label: 'スタッフ', header: ['ID', '氏名', '氏名カナ', '表示名', '時給額', '時給額適用開始日', '休憩時間(分)', '片道交通費', '備考', '削除'] },
+  wages:    { name: 'wage_history.csv', admin: true, label: '時給履歴', header: ['スタッフID', '時給額', '適用開始日'] },
+  // スタッフ用の画面に出す名簿。staff.csv から自動で作る（時給・氏名は入れない）
+  members:  { name: 'members.csv',      label: '名簿',     header: ['ID', '表示名', '休憩時間(分)', '削除'] },
   shifts:   { name: 'shifts.csv',       label: 'シフト',   header: ['日付', 'スタッフID', '開始', '終了'] },
   actuals:  { name: 'actuals.csv',      label: '実績',     header: ['日付', 'スタッフID', '開始', '終了', '休憩(分)'] },
   settings: { name: 'settings.csv',     label: '設定',     header: ['項目', '値'] },
 };
+const KEYS = ROLE === 'admin' ? ['staff', 'wages', 'shifts', 'actuals', 'settings'] : ['members', 'shifts', 'actuals', 'settings'];
 
 /** 画面で使う形 <-> CSV の行 */
 const CODEC = {
@@ -20,6 +27,10 @@ const CODEC = {
       brk: toInt(r['休憩時間(分)']), fare: toInt(r['片道交通費']), note: r['備考'] || '', deleted: r['削除'] === '1' }),
     to: s => ({ 'ID': s.id, '氏名': s.name, '氏名カナ': s.kana, '表示名': s.disp, '時給額': s.wage, '時給額適用開始日': s.date,
       '休憩時間(分)': s.brk, '片道交通費': s.fare, '備考': s.note, '削除': s.deleted ? '1' : '' }),
+  },
+  members: {
+    from: r => ({ id: r['ID'], disp: r['表示名'], brk: toInt(r['休憩時間(分)']), deleted: r['削除'] === '1' }),
+    to: s => ({ 'ID': s.id, '表示名': s.disp, '休憩時間(分)': s.brk, '削除': s.deleted ? '1' : '' }),
   },
   wages: {
     from: r => ({ staffId: r['スタッフID'], wage: toInt(r['時給額']), date: normDate(r['適用開始日']) }),
@@ -36,7 +47,7 @@ const CODEC = {
   settings: { from: r => ({ key: r['項目'], value: r['値'] }), to: s => ({ '項目': s.key, '値': s.value }) },
 };
 
-const CONN_KEY = 'arubaito-mobile-conn';
+const CONN_KEY = 'arubaito-mobile-' + ROLE;
 class StoreError extends Error { constructor(msg, status) { super(msg); this.status = status; } }
 
 const Store = {
@@ -53,8 +64,15 @@ const Store = {
     const prev = this.conn;
     this.conn = { repo, token };
     try {
-      const info = await (await this.api('')).json();
-      if (!info.private) throw new StoreError('このリポジトリは公開されています。氏名や時給が誰でも見られてしまうため、非公開（Private）のリポジトリだけ使えます。');
+      await this.checkPrivate(false);
+      if (ROLE === 'admin') {
+        try { await this.checkPrivate(true); }
+        catch (e) { throw e.status === 404 ? new StoreError('このアクセスキーでは管理者用のデータを開けません。管理者用のキーか確認してください。') : e; }
+      } else {
+        let canReadAdmin = true;
+        try { await this.api('', { admin: true }); } catch (e) { if (e.status !== 404 && e.status !== 403) throw e; canReadAdmin = false; }
+        if (canReadAdmin) throw new StoreError('これは管理者用のアクセスキーです。時給などが見られるキーなので、スタッフ用のキーを使ってください。');
+      }
       localStorage.setItem(CONN_KEY, JSON.stringify(this.conn));
     } catch (e) {
       this.conn = prev;
@@ -62,10 +80,15 @@ const Store = {
     }
   },
 
-  async api(path, opt = {}) {
+  async checkPrivate(admin) {
+    const info = await (await this.api('', { admin })).json();
+    if (!info.private) throw new StoreError('このリポジトリは公開されています。誰でも見られてしまうため、非公開（Private）のリポジトリだけ使えます。');
+  },
+
+  async api(path, { admin, ...opt } = {}) {
     let res;
     try {
-      res = await fetch(`https://api.github.com/repos/${this.conn.repo}${path}`, {
+      res = await fetch(`https://api.github.com/repos/${this.conn.repo}${admin ? '-admin' : ''}${path}`, {
         ...opt, cache: 'no-store',
         headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${this.conn.token}`, 'X-GitHub-Api-Version': '2022-11-28' },
       });
@@ -84,7 +107,7 @@ const Store = {
   /** → { rows, sha }。ファイルが無いときは空 */
   async read(key) {
     let j;
-    try { j = await (await this.api(`/contents/data/${FILES[key].name}`)).json(); }
+    try { j = await (await this.api(`/contents/data/${FILES[key].name}`, { admin: FILES[key].admin })).json(); }
     catch (e) { if (e.status === 404) return { rows: [], sha: null }; throw e; }
     return { rows: this.parse(key, b64ToText(j.content)), sha: j.sha };
   },
@@ -109,7 +132,7 @@ const Store = {
       const body = { message, content: textToB64(this.toCsv(key, next)) };
       if (sha) body.sha = sha;
       try {
-        await this.api(`/contents/data/${FILES[key].name}`, { method: 'PUT', body: JSON.stringify(body) });
+        await this.api(`/contents/data/${FILES[key].name}`, { method: 'PUT', body: JSON.stringify(body), admin: FILES[key].admin });
         return next;
       } catch (e) {
         // 他の端末と同時に保存した → 読み直してやり直す

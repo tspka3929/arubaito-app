@@ -29,14 +29,15 @@ function toast(msg) {
 }
 
 async function loadAll() {
-  const keys = Object.keys(FILES);
-  const res = await Promise.all(keys.map(k => Store.read(k)));
+  const res = await Promise.all(KEYS.map(k => Store.read(k)));
   // 全部無いときは、空のリポジトリなのか権限が無いのかを確かめる
   if (res.every(r => !r.sha)) await Store.api('');
-  keys.forEach((k, i) => { db[k] = res[i].rows; });
+  KEYS.forEach((k, i) => { db[k === 'members' ? 'staff' : k] = res[i].rows; });
   db.wages = compactWages(db.wages);
   loadedAt = Date.now();
 }
+/** スタッフ用の画面に出す名簿を、スタッフ情報に合わせて作り直す */
+const syncMembers = () => Store.update('members', '名簿を更新', () => db.staff);
 async function refresh(quiet) {
   if (!Store.conn) return;
   $('reload').classList.add('spin');
@@ -81,7 +82,7 @@ function draw() {
   $('reload').hidden = $('gear').hidden = !Store.conn;
   document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
   if (!Store.conn) return drawSetup();
-  $('title').textContent = { shift: 'シフト', actual: '実績', pay: '支給額', staff: 'スタッフ' }[tab];
+  $('title').textContent = { shift: 'シフト', actual: '実績', pay: '支給額', staff: 'スタッフ' }[tab] + (ROLE === 'admin' ? '（管理者）' : '');
   ({ shift: drawCalendar, actual: drawCalendar, pay: drawPay, staff: drawStaff })[tab]();
 }
 
@@ -135,7 +136,7 @@ function drawCalendar() {
   view.querySelectorAll('[data-i]').forEach(b => { b.onclick = () => entrySheet(selDate, items[+b.dataset.i].staffId); });
   view.querySelectorAll('[data-q]').forEach(b => { b.onclick = () => quickActual(items[+b.dataset.q], b); });
   $('add').onclick = () => {
-    if (!liveStaff().length) return toast('先に「スタッフ」でスタッフを登録してください');
+    if (!liveStaff().length) return toast('スタッフが登録されていません。管理者の画面で登録してください');
     entrySheet(selDate, '');
   };
 }
@@ -340,6 +341,7 @@ function staffSheet(s) {
         checkDup(rows);
         return rows.some(o => o.id === id) ? rows.map(o => o.id === id ? n : o) : [...rows, n];
       });
+      await syncMembers();
     }, '登録しました');
   };
   if (s) $('s-del').onclick = () => {
@@ -349,35 +351,45 @@ function staffSheet(s) {
     saving(async () => {
       if (cnt) db.shifts = await Store.update('shifts', '削除したスタッフのシフトを取消', rows => rows.filter(e => !isFuture(e)));
       db.staff = await Store.update('staff', 'スタッフを削除', rows => rows.map(o => o.id === id ? { ...o, deleted: true } : o));
+      await syncMembers();
     }, '削除しました');
   };
 }
 
 /* ---------- 設定 ---------- */
 function settingsSheet() {
+  const admin = ROLE === 'admin';
   openSheet(`<h2>設定</h2>
-    <label>時刻の入力単位<select id="c-unit">${TIME_UNITS.map(([v, l]) => `<option value="${v}"${+v === timeUnit() ? ' selected' : ''}>${l}</option>`).join('')}</select></label>
+    ${admin ? `<label>時刻の入力単位<select id="c-unit">${TIME_UNITS.map(([v, l]) => `<option value="${v}"${+v === timeUnit() ? ' selected' : ''}>${l}</option>`).join('')}</select></label>
     <button class="primary wide" id="c-save">入力単位を保存</button>
     <p class="err" role="alert"></p>
     <h3>PC版とのデータの受け渡し</h3>
-    <p class="note">PC版の data フォルダのCSVを選ぶと、同じ種類のデータを丸ごと置き換えます。</p>
+    <p class="note">PC版の data フォルダのCSV（staff・wage_history・shifts・actuals）を選ぶと、同じ種類のデータを丸ごと置き換えます。</p>
     <input type="file" id="c-file" accept=".csv,text/csv" multiple hidden>
-    <div class="two"><button id="c-imp">CSVを取り込む</button><button id="c-exp">CSVを書き出す</button></div>
+    <div class="two"><button id="c-imp">CSVを取り込む</button><button id="c-exp">CSVを書き出す</button></div>` : ''}
     <h3>この端末の接続</h3>
     <p class="note">${esc(Store.conn.repo)}</p>
     <div class="two"><button class="danger" id="c-out">接続を解除</button><button data-close>閉じる</button></div>`);
+  $('c-out').onclick = () => {
+    if (!confirm('この端末の接続を解除しますか？\nデータは消えません。もう一度使うにはアクセスキーが必要です。')) return;
+    Store.forget(); loadedAt = 0;
+    Object.keys(db).forEach(k => { db[k] = []; });
+    sheet.close(); draw();
+  };
+  if (!admin) return;
   const err = sheet.querySelector('.err');
   $('c-save').onclick = () => {
     const value = $('c-unit').value, key = '時刻の入力単位(分)';
     saving(async () => { db.settings = await Store.update('settings', '設定を変更', rows => [...rows.filter(r => r.key !== key), { key, value }]); }, '保存しました');
   };
+  const CSVS = ['staff', 'wages', 'shifts', 'actuals'];
   $('c-imp').onclick = () => $('c-file').click();
   $('c-file').onchange = async () => {
     err.textContent = '';
     const files = [...$('c-file').files], picked = [];
     $('c-file').value = '';
     for (const f of files) {
-      const key = Object.keys(FILES).find(k => FILES[k].name === f.name);
+      const key = CSVS.find(k => FILES[k].name === f.name);
       const text = await f.text();
       const head = (parseCSV(text.replace(/^\uFEFF/, ''))[0] || []).map(h => h.trim());
       // 片道交通費は、追加前に保存されたCSVには無い
@@ -391,18 +403,13 @@ function settingsSheet() {
     saving(async () => {
       for (const p of picked) await Store.update(p.key, 'PC版のデータを取り込み', () => p.rows);
       await loadAll();
+      await syncMembers();
     }, '取り込みました');
   };
   $('c-exp').onclick = async () => {
-    const files = Object.keys(FILES).map(k => new File([Store.toCsv(k, db[k])], FILES[k].name, { type: 'text/csv' }));
+    const files = CSVS.map(k => new File([Store.toCsv(k, db[k])], FILES[k].name, { type: 'text/csv' }));
     if (await shareFiles(files)) return;
     for (const f of files) { downloadBlob(f, f.name); await new Promise(r => setTimeout(r, 300)); }
-  };
-  $('c-out').onclick = () => {
-    if (!confirm('この端末の接続を解除しますか？\nデータは消えません。もう一度使うにはアクセスキーが必要です。')) return;
-    Store.forget(); loadedAt = 0;
-    Object.keys(db).forEach(k => { db[k] = []; });
-    sheet.close(); draw();
   };
 }
 
@@ -410,12 +417,12 @@ function settingsSheet() {
 function drawSetup() {
   $('title').textContent = 'アルバイト管理';
   const repo = new URLSearchParams(location.hash.slice(1)).get('repo') || '';
-  view.innerHTML = `<section class="card"><h2>はじめに接続の設定をします</h2>
+  view.innerHTML = `<section class="card"><h2>はじめに接続の設定をします${ROLE === 'admin' ? '（管理者用）' : ''}</h2>
     <p class="note">この端末で最初の1回だけ必要です。</p>
     <label>データのリポジトリ<input id="g-repo" value="${esc(repo)}" placeholder="ユーザー名/リポジトリ名" autocapitalize="none" autocorrect="off" spellcheck="false" autocomplete="off"></label>
-    <label>アクセスキー<input id="g-token" type="password" autocomplete="off" placeholder="github_pat_…"></label>
+    <label>${ROLE === 'admin' ? '管理者用' : 'スタッフ用'}のアクセスキー<input id="g-token" type="password" autocomplete="off" placeholder="github_pat_…"></label>
     <p class="err" role="alert"></p><button class="primary wide" id="g-ok">接続する</button>
-    <p class="note">アクセスキーはこの端末の中だけに保存されます。キーを持つ人は時給を含む全データを見られるので、他の人に渡さないでください。</p></section>`;
+    <p class="note">アクセスキーはこの端末の中だけに保存されます。${ROLE === 'admin' ? 'このキーでは時給を含む全データを見られるので、スタッフには渡さないでください。' : ''}</p></section>`;
   $('g-ok').onclick = async () => {
     const b = $('g-ok'), err = view.querySelector('.err');
     if (!$('g-repo').value.trim() || !$('g-token').value.trim()) { err.textContent = '両方とも入力してください。'; return; }
