@@ -224,7 +224,7 @@ function payRows() {
     const brk = Math.min(a.brk ?? s.brk ?? 0, gross);
     const min = gross - brk, wage = wageAt(db.wages, a.staffId, a.date);
     const pay = wage == null ? 0 : Math.floor(min * wage / 60), fare = (s.fare || 0) * 2;
-    return { ...a, s, gross, brk, min, wage, pay, fare, total: pay + fare };
+    return { ...a, s, gross, brk, min, wage, pay, fare, total: pay + fare, ot: overtimePay(min, wage) };
   }).sort((a, b) => a.date.localeCompare(b.date) || byDisp(a, b));
 }
 const sum = (rows, k) => rows.reduce((t, r) => t + r[k], 0);
@@ -238,22 +238,22 @@ function drawPay() {
   const cards = payGroups(rows).map(g => {
     const s = g[0].s;
     const warn = [g.some(r => r.wage == null) && '時給が未設定の日があります', s.fare == null && '片道交通費が未設定です'].filter(Boolean).join('／');
-    const lines = g.map(r => `<div class="line"><span>${+r.date.slice(8)}日（${dow(r.date)}）<small>${showTime(r.start)}〜${showTime(r.end)}　休憩 ${fmtMin(r.brk)}　時給 ${r.wage == null ? '未設定' : yen(r.wage) + '円'}</small></span><b>${yen(r.total)}円</b></div>`).join('');
-    return `<details class="card"><summary><b>${esc(s.disp)}${s.deleted ? '（削除済）' : ''}</b><strong>${yen(sum(g, 'total'))}円</strong><small>${g.length}日・実働 ${fmtMin(sum(g, 'min'))}・給与 ${yen(sum(g, 'pay'))}円・交通費 ${yen(sum(g, 'fare'))}円</small>${warn ? `<small class="warn">${warn}</small>` : ''}</summary>${lines}</details>`;
+    const lines = g.map(r => `<div class="line"><span>${+r.date.slice(8)}日（${dow(r.date)}）<small>${showTime(r.start)}〜${showTime(r.end)}　休憩 ${fmtMin(r.brk)}　時給 ${r.wage == null ? '未設定' : yen(r.wage) + '円'}</small>${r.ot ? `<small>割増賃金(25%分) ${yen(r.ot)}円</small>` : ''}</span><b>${yen(r.total)}円</b></div>`).join('');
+    return `<details class="card"><summary><b>${esc(s.disp)}${s.deleted ? '（削除済）' : ''}</b><strong>${yen(sum(g, 'total'))}円</strong><small>${g.length}日・実働 ${fmtMin(sum(g, 'min'))}・給与 ${yen(sum(g, 'pay'))}円・交通費 ${yen(sum(g, 'fare'))}円</small>${sum(g, 'ot') ? `<small>割増賃金(25%分) ${yen(sum(g, 'ot'))}円（支給額に含まず）</small>` : ''}${warn ? `<small class="warn">${warn}</small>` : ''}</summary>${lines}</details>`;
   }).join('');
-  view.innerHTML = monthBar() + `<section class="card total"><span>支給額合計</span><strong>${yen(sum(rows, 'total'))}円</strong><small>給与 ${yen(sum(rows, 'pay'))}円 ＋ 交通費 ${yen(sum(rows, 'fare'))}円</small></section>` +
+  view.innerHTML = monthBar() + `<section class="card total"><span>支給額合計</span><strong>${yen(sum(rows, 'total'))}円</strong><small>給与 ${yen(sum(rows, 'pay'))}円 ＋ 交通費 ${yen(sum(rows, 'fare'))}円</small><p class="ot">割増賃金(25%分)　<b>${yen(sum(rows, 'ot'))}円</b><small>支給額には含まれていません</small></p></section>` +
     (cards || '<section class="card"><p class="note">この月の実績はありません</p></section>') +
     (rows.length ? '<button class="wide" id="pdf">PDFを作って共有する</button>' : '') +
-    '<p class="note">給与は実働時間×その日の時給（日ごとに1円未満切り捨て）、交通費は勤務日ごとに片道×2です。</p>';
+    '<p class="note">給与は実働時間×その日の時給（日ごとに1円未満切り捨て）、交通費は勤務日ごとに片道×2です。<br>割増賃金(25%分)＝1日の実働が8時間を超えた分×時給×25%（日ごとに1円未満切り捨て）。参考表示で、支給額には含まれていません。</p>';
   bindMonth();
   if ($('pdf')) $('pdf').onclick = () => sharePdf(rows);
 }
 function buildReport(rows) {
   const t = (text, num) => ({ text: String(text), num: !!num });
   const time = get => ['gross', 'brk', 'min'].map(k => t(fmtMin(get(k)), 1));
-  const money = get => ['pay', 'fare', 'total'].map(k => t(yen(get(k)) + '円', 1));
+  const money = get => ['pay', 'fare', 'total', 'ot'].map(k => t(yen(get(k)) + '円', 1));
   const groups = payGroups(rows), all = k => sum(rows, k);
-  const tail = [['gross', '拘束時間', 'num'], ['brk', '休憩', 'num'], ['min', '実働時間', 'num'], ['wage', '時給', 'num'], ['pay', '給与額', 'num'], ['fare', '交通費', 'num'], ['total', '支給額', 'num']];
+  const tail = [['gross', '拘束時間', 'num'], ['brk', '休憩', 'num'], ['min', '実働時間', 'num'], ['wage', '時給', 'num'], ['pay', '給与額', 'num'], ['fare', '交通費', 'num'], ['total', '支給額', 'num'], ['ot', '割増賃金(25%分)', 'num']];
   return {
     title: `アルバイト実績 ${ym.y}年${ym.m}月`,
     subtitle: `出力日 ${todayStr()}　対象スタッフ ${groups.length}名　支給額合計 ${yen(all('total'))}円（給与 ${yen(all('pay'))}円＋交通費 ${yen(all('fare'))}円）`,
